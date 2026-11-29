@@ -33,12 +33,6 @@
       return;
     }
 
-    var remaining = getOpenRouterRemaining_();
-    if (remaining !== null && remaining <= CFG.FREE_DAY_MIN) {
-      Logger.log('OpenRouter free limit low: ' + remaining);
-      return;
-    }
-
     var text = String(latestHuman.body || latestHuman.text || '');
     var targets = [];
     for (var j = 0; j < CFG.BOTS.length; j++) {
@@ -53,6 +47,19 @@
       props.setProperty('RR_INDEX', String((rrIndex + CFG.ROUND_SIZE) % CFG.BOTS.length));
     }
 
+    var needOR = false;
+    for (var n = 0; n < targets.length; n++) {
+      if (targets[n].provider !== 'gemini') { needOR = true; break; }
+    }
+    var orLow = false;
+    if (needOR) {
+      var remaining = getOpenRouterRemaining_();
+      if (remaining !== null && remaining <= CFG.FREE_DAY_MIN) {
+        orLow = true;
+        Logger.log('OpenRouter free limit low: ' + remaining);
+      }
+    }
+
     var contextLines = [];
     var startIdx = Math.max(0, msgs.length - 8);
     for (var c = startIdx; c < msgs.length; c++) {
@@ -63,8 +70,16 @@
 
     for (var t = 0; t < targets.length; t++) {
       var bot = targets[t];
-      fetchMessages_(bot.key);
-      var reply = askOpenRouter_(bot, contextLines.join('\n'), text);
+      var reply = null;
+      if (bot.provider === 'gemini') {
+        if (!CFG.GEMINI_KEY) continue;
+        fetchMessages_(bot.key);
+        reply = askGemini_(bot, contextLines.join('\n'), text);
+      } else {
+        if (orLow) continue;
+        fetchMessages_(bot.key);
+        reply = askOpenRouter_(bot, contextLines.join('\n'), text);
+      }
       if (reply) {
         var ok = sendArsenMessage_(bot.key, reply, latestHuman.id);
         if (ok) contextLines.push(bot.name + ': ' + reply);
@@ -118,6 +133,31 @@
     } catch (e) {
       return null;
     }
+  }
+
+  function askGemini_(bot, historyText, userMsg) {
+    var model = bot.model || CFG.GEMINI_MODEL || 'gemini-3.8-flash';
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(CFG.GEMINI_KEY);
+    var sysPrompt = '당신은 "주식회사 혀준" 방의 AI "' + bot.name + '"입니다. ' + bot.persona + ' 한국어 존댓말로 2~5문장 정도로 핵심만 깔끔하게 답하세요. 앞선 다른 AI의 의견이 있으면 자연스럽게 이어받아 답하세요.';
+    var userPrompt = '최근 방 대화:\n' + historyText + '\n\n방금 주인님의 말: ' + userMsg;
+    try {
+      var res = UrlFetchApp.fetch(url, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify({
+          systemInstruction: { parts: [{ text: sysPrompt }] },
+          contents: [{ parts: [{ text: userPrompt }] }],
+          generationConfig: { maxOutputTokens: 900 }
+        }),
+        muteHttpExceptions: true
+      });
+      if (res.getResponseCode() === 200) {
+        var body = JSON.parse(res.getContentText());
+        var parts = body.candidates && body.candidates[0] && body.candidates[0].content && body.candidates[0].content.parts;
+        if (parts && parts[0] && parts[0].text) return String(parts[0].text).trim();
+      }
+    } catch (e) {}
+    return null;
   }
 
   function askOpenRouter_(bot, historyText, userMsg) {
